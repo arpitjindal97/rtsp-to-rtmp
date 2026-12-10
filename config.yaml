@@ -37,3 +37,57 @@ streams:
     health_check:
       connect_timeout: 2s
       frame_timeout: 3s
+
+  - name: terrace
+    source: rtsp://inventree.msmartpay.in:554/terrace
+    output_path: /terrace
+
+    video:
+      codec: h264
+      resolution: 1920x1080
+      fps: 25
+      placeholder: offline.jpg
+
+    reconnect:
+      initial_delay: 500ms
+      max_delay: 3s
+
+    health_check:
+      connect_timeout: 2s
+      frame_timeout: 3s
+
+  - name: backstairs
+    source: rtsp://inventree.msmartpay.in:554/backstairs
+    output_path: /backstairs
+
+    video:
+      codec: h264
+      resolution: 1920x1080
+      fps: 50
+      placeholder: offline.jpg
+
+    reconnect:
+      initial_delay: 500ms
+      max_delay: 3s
+
+    health_check:
+      connect_timeout: 2s
+      frame_timeout: 3s
+
+  - name: parking
+    source: rtsp://inventree.msmartpay.in:554/parking
+    output_path: /parking
+
+    video:
+      codec: h264
+      resolution: 1920x1080
+      fps: 25
+      placeholder: offline.jpg
+
+    reconnect:
+      initial_delay: 500ms
+      max_delay: 3s
+
+    health_check:
+      connect_timeout: 2s
+      frame_timeout: 3s
