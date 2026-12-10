@@ -1,0 +1,9 @@
+.git
+.gitignore
+.idea
+Dockerfile*
+compose*.yaml
+config.yaml
+rtsp-go
+*.log
+.DS_Store

@@ -4,13 +4,31 @@ An RTSP video proxy that keeps downstream client sessions alive when an upstream
 
 ## Requirements
 
-- Go 1.24 or newer
-- `ffmpeg` in `PATH` (used to encode placeholders, normalize source audio, and publish RTMP)
+- Docker Desktop or Docker Engine with Docker Compose
+
+Go and FFmpeg are installed inside the image stages; neither is required on the host.
 
 ## Run
 
+`config.yaml` and `offline.jpg` are mounted read-only and are not copied into the image. This keeps RTMP stream keys out of Docker image layers.
+
 ```sh
-go run ./cmd/rtsp-go -config config.yaml
+docker compose up --build -d
+```
+
+The Compose file defaults to native `linux/arm64` images for this Mac. On an Intel/AMD64 host, run `DOCKER_PLATFORM=linux/amd64 docker compose up --build -d` instead.
+
+The Go binary is compiled by the multi-stage `Dockerfile`, and the service runs only inside the container. Check its state and logs with:
+
+```sh
+docker compose ps
+docker compose logs -f rtsp-go
+```
+
+Stop it with:
+
+```sh
+docker compose down
 ```
 
 The included configuration publishes five local RTSP paths:
@@ -45,13 +63,12 @@ RTMP publishing always uses stream copy. The `tapo` stream therefore remains H.2
 
 Each destination is supervised independently. If FFmpeg exits or the destination disconnects, the program restarts only that publisher with exponential backoff. RTMP reads the stable local RTSP output, so it receives the same source/placeholder/source failover sequence as RTSP clients. Video is copied unchanged. Source audio is normalized to 44.1 kHz stereo AAC, published on both RTSP and RTMP, and replaced with encoded silence while the source is unavailable. Destination URLs are redacted from FFmpeg error logs because they commonly contain stream keys.
 
-## Build and test
+## Build
+
+The image build downloads dependencies, runs Go vet, then compiles a stripped Linux binary in the builder stage:
 
 ```sh
-go test ./...
-go test -race ./...
-go vet ./...
-go build -o rtsp-go ./cmd/rtsp-go
+docker compose build
 ```
 
 ## Behaviour
