@@ -1,0 +1,21 @@
+server:
+  listen: ":8554"
+
+streams:
+  - name: tapo
+    source: rtsp://inventree.msmartpay.in:554/tapo
+    output_path: /tapo
+
+    video:
+      codec: h265
+      resolution: 3840x2160
+      fps: 25
+      placeholder: offline.jpg
+
+    reconnect:
+      initial_delay: 500ms
+      max_delay: 3s
+
+    health_check:
+      connect_timeout: 2s
+      frame_timeout: 3s

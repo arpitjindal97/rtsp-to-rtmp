@@ -1,0 +1,95 @@
+package rtspout
+
+import (
+	"fmt"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/bluenviron/gortsplib/v5"
+	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/gortsplib/v5/pkg/format/rtph265"
+	"github.com/pion/rtp"
+)
+
+func TestServerPublishesH265AccessUnit(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	listener.Close()
+
+	server := NewServer(address)
+	output, err := server.Add("camera1", "h265")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	url, err := base.ParseURL(fmt.Sprintf("rtsp://%s/camera1", address))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := gortsplib.Client{Scheme: url.Scheme, Host: url.Host}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	desc, _, err := client.Describe(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forma *format.H265
+	media := desc.FindFormat(&forma)
+	if media == nil {
+		t.Fatal("H265 format not found")
+	}
+	decoder, err := forma.CreateDecoder()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Setup(desc.BaseURL, media, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	received := make(chan [][]byte, 1)
+	client.OnPacketRTP(media, forma, func(packet *rtp.Packet) {
+		au, decodeErr := decoder.Decode(packet)
+		if decodeErr != nil {
+			if decodeErr != rtph265.ErrMorePacketsNeeded && decodeErr != rtph265.ErrNonStartingPacketAndNoPrevious {
+				t.Errorf("decode RTP: %v", decodeErr)
+			}
+			return
+		}
+		select {
+		case received <- au:
+		default:
+		}
+	})
+	if _, err := client.Play(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	wanted := [][]byte{{0x26, 0x01, 0xaa}}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if err := output.WriteAU(wanted, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case au := <-received:
+			if len(au) != 1 || string(au[0]) != string(wanted[0]) {
+				t.Fatalf("received AU = %v", au)
+			}
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	t.Fatal("client did not receive access unit")
+}
