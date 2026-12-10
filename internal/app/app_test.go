@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/bluenviron/gortsplib/v5"
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
+	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/pion/rtp"
 
@@ -72,6 +74,71 @@ func TestAppKeepsClientConnectedAcrossSourceFailureAndRecovery(t *testing.T) {
 
 	sourceServer, stopSource = startSource(t, sourceAddress)
 	waitForFrameKind(t, frames, true, 3*time.Second)
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("application did not stop")
+	}
+}
+
+func TestAppKeepsTwoClientsConnectedAcrossSharedSourceFailureAndRecovery(t *testing.T) {
+	sourceAddress := freeAddress(t)
+	outputAddress := freeAddress(t)
+	placeholderPath := writeJPEG(t)
+
+	sourceServer, stopSource := startDualSource(t, sourceAddress)
+	defer func() {
+		if sourceServer != nil {
+			stopSource()
+		}
+	}()
+
+	streamConfig := func(name, codec string) config.StreamConfig {
+		return config.StreamConfig{
+			Name: name, Source: fmt.Sprintf("rtsp://%s/%s", sourceAddress, name), OutputPath: name,
+			Video:       config.VideoConfig{Codec: codec, Width: 320, Height: 180, FPS: 20, Placeholder: placeholderPath},
+			Reconnect:   config.ReconnectConfig{InitialDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
+			HealthCheck: config.HealthConfig{ConnectTimeout: 200 * time.Millisecond, FrameTimeout: 150 * time.Millisecond},
+		}
+	}
+	cfg := &config.Config{
+		Server: config.ServerConfig{Listen: outputAddress},
+		Streams: []config.StreamConfig{
+			streamConfig("tapo", "h265"),
+			streamConfig("maingate", "h264"),
+		},
+	}
+
+	application, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- application.Run(ctx) }()
+
+	tapoFrames, closeTapo := readOutputCodec(t, fmt.Sprintf("rtsp://%s/tapo", outputAddress), "h265", []byte{0x26, 0x01, 0xaa})
+	defer closeTapo()
+	maingateFrames, closeMaingate := readOutputCodec(t, fmt.Sprintf("rtsp://%s/maingate", outputAddress), "h264", []byte{0x65, 0xaa})
+	defer closeMaingate()
+
+	waitForFrameKind(t, tapoFrames, true, 3*time.Second)
+	waitForFrameKind(t, maingateFrames, true, 3*time.Second)
+
+	stopSource()
+	sourceServer = nil
+	waitForFrameKind(t, tapoFrames, false, 3*time.Second)
+	waitForFrameKind(t, maingateFrames, false, 3*time.Second)
+
+	sourceServer, stopSource = startDualSource(t, sourceAddress)
+	waitForFrameKind(t, tapoFrames, true, 3*time.Second)
+	waitForFrameKind(t, maingateFrames, true, 3*time.Second)
 
 	cancel()
 	select {
@@ -147,7 +214,49 @@ func startSource(t *testing.T, address string) (*rtspout.Server, func()) {
 	}
 }
 
+func startDualSource(t *testing.T, address string) (*rtspout.Server, func()) {
+	t.Helper()
+	server := rtspout.NewServer(address)
+	tapo, err := server.Add("tapo", "h265")
+	if err != nil {
+		t.Fatal(err)
+	}
+	maingate, err := server.Add("maingate", "h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case now := <-ticker.C:
+				_ = tapo.WriteAU([][]byte{{0x26, 0x01, 0xaa}}, now)
+				_ = maingate.WriteAU([][]byte{{0x65, 0xaa}}, now)
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return server, func() {
+		cancel()
+		server.Close()
+	}
+}
+
 func readOutput(t *testing.T, rawURL string) (<-chan bool, func()) {
+	return readOutputCodec(t, rawURL, "h265", []byte{0x26, 0x01, 0xaa})
+}
+
+type testRTPDecoder interface {
+	Decode(*rtp.Packet) ([][]byte, error)
+}
+
+func readOutputCodec(t *testing.T, rawURL string, codec string, marker []byte) (<-chan bool, func()) {
 	t.Helper()
 	url, err := base.ParseURL(rawURL)
 	if err != nil {
@@ -181,13 +290,32 @@ func readOutput(t *testing.T, rawURL string) (<-chan bool, func()) {
 		client.Close()
 		t.Fatal(err)
 	}
-	var forma *format.H265
-	media := desc.FindFormat(&forma)
-	if media == nil {
+	var media *description.Media
+	var forma format.Format
+	var decoder testRTPDecoder
+	switch codec {
+	case "h264":
+		var f *format.H264
+		media = desc.FindFormat(&f)
+		if media == nil {
+			client.Close()
+			t.Fatal("H264 format not found")
+		}
+		decoder, err = f.CreateDecoder()
+		forma = f
+	case "h265":
+		var f *format.H265
+		media = desc.FindFormat(&f)
+		if media == nil {
+			client.Close()
+			t.Fatal("H265 format not found")
+		}
+		decoder, err = f.CreateDecoder()
+		forma = f
+	default:
 		client.Close()
-		t.Fatal("H265 format not found")
+		t.Fatalf("unsupported test codec %q", codec)
 	}
-	decoder, err := forma.CreateDecoder()
 	if err != nil {
 		client.Close()
 		t.Fatal(err)
@@ -204,7 +332,7 @@ func readOutput(t *testing.T, rawURL string) (<-chan bool, func()) {
 		}
 		isSource := false
 		for _, nalu := range au {
-			if len(nalu) == 3 && nalu[0] == 0x26 && nalu[1] == 0x01 && nalu[2] == 0xaa {
+			if bytes.Equal(nalu, marker) {
 				isSource = true
 			}
 		}
