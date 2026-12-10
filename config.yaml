@@ -5,6 +5,7 @@ streams:
   - name: tapo
     source: rtsp://inventree.msmartpay.in:554/tapo
     output_path: /tapo
+    rtmp_outputs: []
 
     video:
       codec: h265
@@ -23,6 +24,7 @@ streams:
   - name: maingate
     source: rtsp://inventree.msmartpay.in:554/maingate
     output_path: /maingate
+    rtmp_outputs: []
 
     video:
       codec: h264
@@ -41,6 +43,7 @@ streams:
   - name: terrace
     source: rtsp://inventree.msmartpay.in:554/terrace
     output_path: /terrace
+    rtmp_outputs: []
 
     video:
       codec: h264
@@ -59,6 +62,7 @@ streams:
   - name: backstairs
     source: rtsp://inventree.msmartpay.in:554/backstairs
     output_path: /backstairs
+    rtmp_outputs: []
 
     video:
       codec: h264
@@ -77,6 +81,7 @@ streams:
   - name: parking
     source: rtsp://inventree.msmartpay.in:554/parking
     output_path: /parking
+    rtmp_outputs: []
 
     video:
       codec: h264

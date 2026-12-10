@@ -22,12 +22,19 @@ type ServerConfig struct {
 }
 
 type StreamConfig struct {
-	Name        string          `yaml:"name"`
-	Source      string          `yaml:"source"`
-	OutputPath  string          `yaml:"output_path"`
-	Video       VideoConfig     `yaml:"video"`
-	Reconnect   ReconnectConfig `yaml:"reconnect"`
-	HealthCheck HealthConfig    `yaml:"health_check"`
+	Name        string             `yaml:"name"`
+	Source      string             `yaml:"source"`
+	OutputPath  string             `yaml:"output_path"`
+	Video       VideoConfig        `yaml:"video"`
+	Reconnect   ReconnectConfig    `yaml:"reconnect"`
+	HealthCheck HealthConfig       `yaml:"health_check"`
+	RTMPOutputs []RTMPOutputConfig `yaml:"rtmp_outputs"`
+}
+
+type RTMPOutputConfig struct {
+	URL        string          `yaml:"url"`
+	VideoCodec string          `yaml:"video_codec"`
+	Reconnect  ReconnectConfig `yaml:"reconnect"`
 }
 
 type VideoConfig struct {
@@ -170,6 +177,26 @@ func validateStream(stream *StreamConfig, configDir string) error {
 	}
 	if stream.HealthCheck.ConnectTimeout <= 0 || stream.HealthCheck.FrameTimeout <= 0 {
 		return fmt.Errorf("health-check timeouts must be positive")
+	}
+	for i := range stream.RTMPOutputs {
+		output := &stream.RTMPOutputs[i]
+		parsed, err := url.Parse(output.URL)
+		if err != nil || (parsed.Scheme != "rtmp" && parsed.Scheme != "rtmps") || parsed.Host == "" {
+			return fmt.Errorf("invalid RTMP output URL %q", output.URL)
+		}
+		if output.VideoCodec == "" {
+			output.VideoCodec = "copy"
+		}
+		if output.VideoCodec != "copy" {
+			return fmt.Errorf("RTMP transcoding is disabled; video_codec must be copy")
+		}
+		if output.Reconnect.InitialDelay == 0 && output.Reconnect.MaxDelay == 0 {
+			output.Reconnect.InitialDelay = time.Second
+			output.Reconnect.MaxDelay = 10 * time.Second
+		}
+		if output.Reconnect.InitialDelay <= 0 || output.Reconnect.MaxDelay <= 0 || output.Reconnect.InitialDelay > output.Reconnect.MaxDelay {
+			return fmt.Errorf("RTMP reconnect delays must be positive and initial_delay must not exceed max_delay")
+		}
 	}
 	return nil
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/arpitjindal97/rtsp-go/internal/config"
 	"github.com/arpitjindal97/rtsp-go/internal/placeholder"
 	"github.com/arpitjindal97/rtsp-go/internal/reconnect"
+	"github.com/arpitjindal97/rtsp-go/internal/rtmp"
 	"github.com/arpitjindal97/rtsp-go/internal/rtspin"
 	"github.com/arpitjindal97/rtsp-go/internal/rtspout"
 	streamframe "github.com/arpitjindal97/rtsp-go/internal/stream"
@@ -22,9 +25,10 @@ type runtimeStream struct {
 }
 
 type App struct {
-	server  *rtspout.Server
-	streams []runtimeStream
-	logger  *log.Logger
+	server     *rtspout.Server
+	rtspListen string
+	streams    []runtimeStream
+	logger     *log.Logger
 }
 
 func New(cfg *config.Config, logger *log.Logger) (*App, error) {
@@ -32,8 +36,9 @@ func New(cfg *config.Config, logger *log.Logger) (*App, error) {
 		logger = log.Default()
 	}
 	application := &App{
-		server: rtspout.NewServer(cfg.Server.Listen),
-		logger: logger,
+		server:     rtspout.NewServer(cfg.Server.Listen),
+		rtspListen: cfg.Server.Listen,
+		logger:     logger,
 	}
 
 	for _, streamConfig := range cfg.Streams {
@@ -73,6 +78,20 @@ func (a *App) Run(parent context.Context) error {
 	var wg sync.WaitGroup
 	for i := range a.streams {
 		runtime := &a.streams[i]
+		inputURL := localRTSPURL(a.rtspListen, runtime.config.OutputPath)
+		for _, outputConfig := range runtime.config.RTMPOutputs {
+			publisher := rtmp.NewPublisher(rtmp.Config{
+				InputURL:     inputURL,
+				OutputURL:    outputConfig.URL,
+				InitialDelay: outputConfig.Reconnect.InitialDelay,
+				MaxDelay:     outputConfig.Reconnect.MaxDelay,
+			}, a.logger)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = publisher.Run(ctx)
+			}()
+		}
 		frames := make(chan streamframe.Frame, 256)
 
 		wg.Add(1)
@@ -123,6 +142,17 @@ func (a *App) Run(parent context.Context) error {
 		return nil
 	}
 	return result
+}
+
+func localRTSPURL(listen string, path string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return ""
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return fmt.Sprintf("rtsp://%s/%s", net.JoinHostPort(host, port), strings.Trim(path, "/"))
 }
 
 func (a *App) runSource(ctx context.Context, cfg config.StreamConfig, frames chan<- streamframe.Frame) {

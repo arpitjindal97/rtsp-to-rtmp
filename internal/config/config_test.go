@@ -105,3 +105,62 @@ streams:
 		t.Fatal("Load() succeeded with unsupported codec")
 	}
 }
+
+func TestLoadParsesRTMPOutputsAndAppliesDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	err := os.WriteFile(path, []byte(`
+server: {listen: ":8554"}
+streams:
+  - name: camera
+    source: rtsp://camera.example/stream
+    output_path: camera
+    video: {codec: h264, resolution: 1920x1080, fps: 25, placeholder: offline.jpg}
+    reconnect: {initial_delay: 500ms, max_delay: 3s}
+    health_check: {connect_timeout: 2s, frame_timeout: 3s}
+    rtmp_outputs:
+      - url: rtmp://stream.example/live/camera
+`), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	outputs := cfg.Streams[0].RTMPOutputs
+	if len(outputs) != 1 {
+		t.Fatalf("RTMP outputs = %d", len(outputs))
+	}
+	if outputs[0].VideoCodec != "copy" {
+		t.Fatalf("video codec = %q", outputs[0].VideoCodec)
+	}
+	if outputs[0].Reconnect.InitialDelay != time.Second || outputs[0].Reconnect.MaxDelay != 10*time.Second {
+		t.Fatalf("reconnect = %v/%v", outputs[0].Reconnect.InitialDelay, outputs[0].Reconnect.MaxDelay)
+	}
+}
+
+func TestLoadRejectsRTMPTranscoding(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	err := os.WriteFile(path, []byte(`
+server: {listen: ":8554"}
+streams:
+  - name: tapo
+    source: rtsp://camera.example/tapo
+    output_path: tapo
+    video: {codec: h265, resolution: 3840x2160, fps: 25, placeholder: offline.jpg}
+    reconnect: {initial_delay: 500ms, max_delay: 3s}
+    health_check: {connect_timeout: 2s, frame_timeout: 3s}
+    rtmp_outputs:
+      - url: rtmp://stream.example/live/tapo
+        video_codec: libx264
+`), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load() accepted RTMP transcoding")
+	}
+}

@@ -11,7 +11,9 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +26,177 @@ import (
 	"github.com/arpitjindal97/rtsp-go/internal/config"
 	"github.com/arpitjindal97/rtsp-go/internal/rtspout"
 )
+
+func TestLocalRTSPURLUsesLoopbackForWildcardListener(t *testing.T) {
+	for _, listen := range []string{":8554", "0.0.0.0:8554", "[::]:8554"} {
+		if got := localRTSPURL(listen, "tapo"); got != "rtsp://127.0.0.1:8554/tapo" {
+			t.Fatalf("localRTSPURL(%q) = %q", listen, got)
+		}
+	}
+}
+
+func TestAppPublishesPlaceholderToRTMP(t *testing.T) {
+	for _, codec := range []string{"h264", "h265"} {
+		t.Run(codec, func(t *testing.T) {
+			testAppPublishesPlaceholderToRTMP(t, codec)
+		})
+	}
+}
+
+func testAppPublishesPlaceholderToRTMP(t *testing.T, codec string) {
+	outputAddress := freeAddress(t)
+	rtmpAddress := freeAddress(t)
+	rtmpURL := fmt.Sprintf("rtmp://%s/live/camera", rtmpAddress)
+	placeholderPath := writeJPEG(t)
+
+	var receiverStderr bytes.Buffer
+	receiver := exec.Command(
+		"ffmpeg", "-v", "error", "-listen", "1",
+		"-i", rtmpURL,
+		"-frames:v", "5", "-f", "null", "-",
+	)
+	receiver.Stderr = &receiverStderr
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if receiver.ProcessState == nil || !receiver.ProcessState.Exited() {
+			_ = receiver.Process.Kill()
+			_, _ = receiver.Process.Wait()
+		}
+	}()
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{Listen: outputAddress},
+		Streams: []config.StreamConfig{{
+			Name: "camera", Source: "rtsp://127.0.0.1:1/unreachable", OutputPath: "camera",
+			Video:       config.VideoConfig{Codec: codec, Width: 320, Height: 180, FPS: 20, Placeholder: placeholderPath},
+			Reconnect:   config.ReconnectConfig{InitialDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
+			HealthCheck: config.HealthConfig{ConnectTimeout: 50 * time.Millisecond, FrameTimeout: 100 * time.Millisecond},
+			RTMPOutputs: []config.RTMPOutputConfig{{
+				URL:       rtmpURL,
+				Reconnect: config.ReconnectConfig{InitialDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
+			}},
+		}},
+	}
+	application, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- application.Run(ctx) }()
+
+	receiverDone := make(chan error, 1)
+	go func() { receiverDone <- receiver.Wait() }()
+	select {
+	case err := <-receiverDone:
+		if err != nil {
+			t.Fatalf("RTMP receiver error = %v; stderr=%s", err, receiverStderr.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RTMP receiver did not receive placeholder frames")
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("application did not stop")
+	}
+}
+
+func TestRTMPClientStaysConnectedAcrossH265SourceFailover(t *testing.T) {
+	sourceAddress := freeAddress(t)
+	outputAddress := freeAddress(t)
+	rtmpAddress := freeAddress(t)
+	rtmpURL := fmt.Sprintf("rtmp://%s/live/tapo", rtmpAddress)
+	placeholderPath := writeJPEG(t)
+
+	sourceServer, stopSource := startSource(t, sourceAddress)
+	defer func() {
+		if sourceServer != nil {
+			stopSource()
+		}
+	}()
+
+	var receiverStdout, receiverStderr bytes.Buffer
+	receiver := exec.Command(
+		"ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1", "-listen", "1",
+		"-i", rtmpURL,
+		"-map", "0:v:0", "-c:v", "copy", "-frames:v", "100", "-f", "null", "-",
+	)
+	receiver.Stdout = &receiverStdout
+	receiver.Stderr = &receiverStderr
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if receiver.ProcessState == nil || !receiver.ProcessState.Exited() {
+			_ = receiver.Process.Kill()
+			_, _ = receiver.Process.Wait()
+		}
+	}()
+
+	cfg := &config.Config{
+		Server: config.ServerConfig{Listen: outputAddress},
+		Streams: []config.StreamConfig{{
+			Name: "tapo", Source: fmt.Sprintf("rtsp://%s/source", sourceAddress), OutputPath: "tapo",
+			Video:       config.VideoConfig{Codec: "h265", Width: 320, Height: 180, FPS: 20, Placeholder: placeholderPath},
+			Reconnect:   config.ReconnectConfig{InitialDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
+			HealthCheck: config.HealthConfig{ConnectTimeout: 200 * time.Millisecond, FrameTimeout: 150 * time.Millisecond},
+			RTMPOutputs: []config.RTMPOutputConfig{{
+				URL:       rtmpURL,
+				Reconnect: config.ReconnectConfig{InitialDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
+			}},
+		}},
+	}
+	application, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- application.Run(ctx) }()
+
+	frames, closeClient := readOutput(t, fmt.Sprintf("rtsp://%s/tapo", outputAddress))
+	defer closeClient()
+	waitForFrameKind(t, frames, true, 3*time.Second)
+
+	stopSource()
+	sourceServer = nil
+	waitForFrameKind(t, frames, false, 3*time.Second)
+
+	sourceServer, stopSource = startSource(t, sourceAddress)
+	waitForFrameKind(t, frames, true, 3*time.Second)
+
+	receiverDone := make(chan error, 1)
+	go func() { receiverDone <- receiver.Wait() }()
+	select {
+	case err := <-receiverDone:
+		if err != nil {
+			t.Fatalf("RTMP receiver error = %v; stderr=%s", err, receiverStderr.String())
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("RTMP receiver did not remain connected for 100 frames")
+	}
+	if !strings.Contains(receiverStdout.String(), "frame=100") {
+		t.Fatalf("RTMP receiver ended before 100 frames; progress=%s stderr=%s", receiverStdout.String(), receiverStderr.String())
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("application did not stop")
+	}
+}
 
 func TestAppKeepsClientConnectedAcrossSourceFailureAndRecovery(t *testing.T) {
 	sourceAddress := freeAddress(t)

@@ -1,11 +1,11 @@
 # rtsp-go
 
-An RTSP video proxy that keeps downstream client sessions alive when an upstream camera fails. It forwards encoded H.264 or H.265 access units without transcoding. When source frames stop, it publishes an encoded static image on the same RTSP session and switches back after the source supplies a random-access frame.
+An RTSP video proxy that keeps downstream client sessions alive when an upstream camera fails and can publish each post-failover stream to independent RTMP or RTMPS destinations. It forwards encoded H.264 or H.265 access units without transcoding. When source frames stop, it publishes an encoded static image and switches back after the source supplies a random-access frame.
 
 ## Requirements
 
 - Go 1.24 or newer
-- `ffmpeg` in `PATH` (used once at startup to encode the placeholder image)
+- `ffmpeg` in `PATH` (used at startup to encode placeholders and as the supervised RTMP publisher)
 
 ## Run
 
@@ -13,10 +13,14 @@ An RTSP video proxy that keeps downstream client sessions alive when an upstream
 go run ./cmd/rtsp-go -config config.yaml
 ```
 
-The included configuration publishes:
+The included configuration publishes five local RTSP paths:
 
 ```text
 rtsp://localhost:8554/tapo
+rtsp://localhost:8554/maingate
+rtsp://localhost:8554/terrace
+rtsp://localhost:8554/backstairs
+rtsp://localhost:8554/parking
 ```
 
 Force TCP when testing:
@@ -24,6 +28,22 @@ Force TCP when testing:
 ```sh
 ffplay -rtsp_transport tcp rtsp://localhost:8554/tapo
 ```
+
+## RTMP outputs
+
+Add one or more destinations to an individual stream. An empty list disables RTMP publishing for that stream:
+
+```yaml
+rtmp_outputs:
+  - url: rtmp://stream.example/live/camera-key
+    reconnect:
+      initial_delay: 1s
+      max_delay: 10s
+```
+
+RTMP publishing always uses stream copy. The `tapo` stream therefore remains H.265 end to end and cannot be transcoded by this program. Its RTMP destination must support HEVC in Enhanced RTMP/FLV; a conventional H.264-only RTMP service will reject it.
+
+Each destination is supervised independently. If FFmpeg exits or the destination disconnects, the program restarts only that publisher with exponential backoff. RTMP reads the stable local RTSP output, so it receives the same source/placeholder/source failover sequence as RTSP clients. Destination URLs are redacted from FFmpeg error logs because they commonly contain stream keys.
 
 ## Build and test
 
@@ -42,6 +62,8 @@ go build -o rtsp-go ./cmd/rtsp-go
 - The proxy waits for a source random-access frame before switching back.
 - RTP sequence numbers and timestamps are regenerated continuously, preventing discontinuities when switching.
 - Source video is repacketized but not decoded or transcoded.
+- RTMP outputs always use stream copy and do not transcode.
+- A failed RTMP destination does not stop RTSP or any other RTMP publisher.
 - The current implementation is video-only; upstream audio is intentionally omitted.
 
 The configured codec, resolution and frame rate must describe the source. The placeholder is encoded with those values so clients do not see a format change during failover.
