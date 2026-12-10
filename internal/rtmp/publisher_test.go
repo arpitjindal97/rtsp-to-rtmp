@@ -30,24 +30,22 @@ func TestBuildArgsCopiesVideoWithoutTranscoding(t *testing.T) {
 	}
 }
 
-func TestBuildArgsAddsSilentAACAudioForYouTubeCompatibility(t *testing.T) {
+func TestBuildArgsUsesProxiedAACAudio(t *testing.T) {
 	args := BuildArgs(Config{
 		InputURL:  "rtsp://127.0.0.1:8554/terrace",
 		OutputURL: "rtmp://stream.example/live/terrace",
 	})
 
 	for _, pair := range [][2]string{
-		{"-map", "1:a:0"},
-		{"-c:a", "aac"},
-		{"-b:a", "128k"},
-		{"-ar", "44100"},
+		{"-map", "0:a:0"},
+		{"-c:a", "copy"},
 	} {
 		if !containsPair(args, pair[0], pair[1]) {
 			t.Fatalf("args missing %q %q: %q", pair[0], pair[1], args)
 		}
 	}
-	if !slices.Contains(args, "anullsrc=channel_layout=stereo:sample_rate=44100") {
-		t.Fatalf("args do not generate silent audio: %q", args)
+	if slices.Contains(args, "anullsrc=channel_layout=stereo:sample_rate=44100") {
+		t.Fatalf("args still generate silent audio: %q", args)
 	}
 }
 

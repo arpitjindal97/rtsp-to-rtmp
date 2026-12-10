@@ -10,6 +10,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/base"
 	"github.com/bluenviron/gortsplib/v5/pkg/description"
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/pion/rtp"
 )
 
@@ -18,11 +19,19 @@ type auEncoder interface {
 }
 
 type Output struct {
-	media   *description.Media
-	encoder auEncoder
-	stream  *gortsplib.ServerStream
-	start   time.Time
-	mu      sync.Mutex
+	videoMedia   *description.Media
+	videoEncoder auEncoder
+	audioMedia   *description.Media
+	audioEncoder auEncoder
+	stream       *gortsplib.ServerStream
+	start        time.Time
+	mu           sync.Mutex
+}
+
+func (o *Output) serverStream() *gortsplib.ServerStream {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stream
 }
 
 func (o *Output) WriteAU(au [][]byte, now time.Time) error {
@@ -32,14 +41,35 @@ func (o *Output) WriteAU(au [][]byte, now time.Time) error {
 	if o.stream == nil {
 		return fmt.Errorf("output is not initialized")
 	}
-	packets, err := o.encoder.Encode(au)
+	packets, err := o.videoEncoder.Encode(au)
 	if err != nil {
 		return err
 	}
 	timestamp := uint32(now.Sub(o.start).Nanoseconds() * 90000 / int64(time.Second))
 	for _, packet := range packets {
 		packet.Timestamp = timestamp
-		if err := o.stream.WritePacketRTPWithNTP(o.media, packet, now); err != nil {
+		if err := o.stream.WritePacketRTPWithNTP(o.videoMedia, packet, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *Output) WriteAudio(au [][]byte, now time.Time) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	if o.stream == nil {
+		return fmt.Errorf("output is not initialized")
+	}
+	packets, err := o.audioEncoder.Encode(au)
+	if err != nil {
+		return err
+	}
+	timestamp := uint32(now.Sub(o.start).Nanoseconds() * 44100 / int64(time.Second))
+	for _, packet := range packets {
+		packet.Timestamp = timestamp
+		if err := o.stream.WritePacketRTPWithNTP(o.audioMedia, packet, now); err != nil {
 			return err
 		}
 	}
@@ -89,11 +119,36 @@ func (s *Server) Add(path string, codec string) (*Output, error) {
 		return nil, fmt.Errorf("unsupported codec %q", codec)
 	}
 
-	media := &description.Media{
+	videoMedia := &description.Media{
 		Type:    description.MediaTypeVideo,
 		Formats: []format.Format{forma},
 	}
-	output := &Output{media: media, encoder: encoder}
+	audioFormat := &format.MPEG4Audio{
+		PayloadTyp: 97,
+		Config: &mpeg4audio.AudioSpecificConfig{
+			Type:          mpeg4audio.ObjectTypeAACLC,
+			SampleRate:    44100,
+			ChannelConfig: 2,
+			ChannelCount:  2,
+		},
+		SizeLength:       13,
+		IndexLength:      3,
+		IndexDeltaLength: 3,
+	}
+	audioEncoder, err := audioFormat.CreateEncoder()
+	if err != nil {
+		return nil, err
+	}
+	audioMedia := &description.Media{
+		Type:    description.MediaTypeAudio,
+		Formats: []format.Format{audioFormat},
+	}
+	output := &Output{
+		videoMedia:   videoMedia,
+		videoEncoder: encoder,
+		audioMedia:   audioMedia,
+		audioEncoder: audioEncoder,
+	}
 	s.outputs[path] = output
 	return output, nil
 }
@@ -106,15 +161,21 @@ func (s *Server) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, output := range s.outputs {
+		output.mu.Lock()
 		output.stream = &gortsplib.ServerStream{
 			Server: s.server,
-			Desc:   &description.Session{Medias: []*description.Media{output.media}},
+			Desc: &description.Session{Medias: []*description.Media{
+				output.videoMedia,
+				output.audioMedia,
+			}},
 		}
 		if err := output.stream.Initialize(); err != nil {
+			output.mu.Unlock()
 			s.server.Close()
 			return err
 		}
 		output.start = time.Now()
+		output.mu.Unlock()
 	}
 	return nil
 }
@@ -122,9 +183,12 @@ func (s *Server) Start() error {
 func (s *Server) Close() {
 	s.mu.Lock()
 	for _, output := range s.outputs {
-		if output.stream != nil {
-			output.stream.Close()
-			output.stream = nil
+		output.mu.Lock()
+		stream := output.stream
+		output.stream = nil
+		output.mu.Unlock()
+		if stream != nil {
+			stream.Close()
 		}
 	}
 	s.mu.Unlock()
@@ -146,7 +210,11 @@ func (s *Server) OnDescribe(ctx *gortsplib.ServerHandlerOnDescribeCtx) (*base.Re
 	if output == nil {
 		return &base.Response{StatusCode: base.StatusNotFound}, nil, nil
 	}
-	return &base.Response{StatusCode: base.StatusOK}, output.stream, nil
+	stream := output.serverStream()
+	if stream == nil {
+		return &base.Response{StatusCode: base.StatusNotFound}, nil, nil
+	}
+	return &base.Response{StatusCode: base.StatusOK}, stream, nil
 }
 
 func (s *Server) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
@@ -154,7 +222,11 @@ func (s *Server) OnSetup(ctx *gortsplib.ServerHandlerOnSetupCtx) (*base.Response
 	if output == nil {
 		return &base.Response{StatusCode: base.StatusNotFound}, nil, nil
 	}
-	return &base.Response{StatusCode: base.StatusOK}, output.stream, nil
+	stream := output.serverStream()
+	if stream == nil {
+		return &base.Response{StatusCode: base.StatusNotFound}, nil, nil
+	}
+	return &base.Response{StatusCode: base.StatusOK}, stream, nil
 }
 
 func (s *Server) OnPlay(_ *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {

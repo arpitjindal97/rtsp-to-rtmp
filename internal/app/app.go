@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/arpitjindal97/rtsp-go/internal/audio"
 	"github.com/arpitjindal97/rtsp-go/internal/config"
 	"github.com/arpitjindal97/rtsp-go/internal/placeholder"
 	"github.com/arpitjindal97/rtsp-go/internal/reconnect"
@@ -22,6 +23,7 @@ type runtimeStream struct {
 	config      config.StreamConfig
 	output      *rtspout.Output
 	placeholder [][]byte
+	silence     []byte
 }
 
 type App struct {
@@ -39,6 +41,13 @@ func New(cfg *config.Config, logger *log.Logger) (*App, error) {
 		server:     rtspout.NewServer(cfg.Server.Listen),
 		rtspListen: cfg.Server.Listen,
 		logger:     logger,
+	}
+
+	audioContext, audioCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	silence, err := audio.GenerateSilence(audioContext, "ffmpeg")
+	audioCancel()
+	if err != nil {
+		return nil, err
 	}
 
 	for _, streamConfig := range cfg.Streams {
@@ -62,6 +71,7 @@ func New(cfg *config.Config, logger *log.Logger) (*App, error) {
 			config:      streamConfig,
 			output:      output,
 			placeholder: placeholderAU,
+			silence:     silence,
 		})
 	}
 	return application, nil
@@ -74,7 +84,7 @@ func (a *App) Run(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	errCh := make(chan error, len(a.streams)+1)
+	errCh := make(chan error, len(a.streams)*2+1)
 	var wg sync.WaitGroup
 	for i := range a.streams {
 		runtime := &a.streams[i]
@@ -124,6 +134,37 @@ func (a *App) Run(parent context.Context) error {
 			defer wg.Done()
 			a.runSource(ctx, runtime.config, frames)
 		}()
+
+		audioFrames := make(chan []byte, 256)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runner := audio.Runner{
+				FrameTimeout: runtime.config.HealthCheck.FrameTimeout,
+				Silence:      runtime.silence,
+				OnModeChange: func(usingSilence bool) {
+					if usingSilence {
+						a.logger.Printf("stream=%s audio=silence", runtime.config.Name)
+					} else {
+						a.logger.Printf("stream=%s audio=source", runtime.config.Name)
+					}
+				},
+			}
+			if err := runner.Run(ctx, audioFrames, func(frame []byte) error {
+				return runtime.output.WriteAudio([][]byte{frame}, time.Now())
+			}); err != nil {
+				select {
+				case errCh <- fmt.Errorf("stream %q audio output: %w", runtime.config.Name, err):
+				case <-ctx.Done():
+				}
+			}
+		}()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.runAudioSource(ctx, runtime.config, audioFrames)
+		}()
 	}
 
 	serverErr := make(chan error, 1)
@@ -153,6 +194,34 @@ func localRTSPURL(listen string, path string) string {
 		host = "127.0.0.1"
 	}
 	return fmt.Sprintf("rtsp://%s/%s", net.JoinHostPort(host, port), strings.Trim(path, "/"))
+}
+
+func (a *App) runAudioSource(ctx context.Context, cfg config.StreamConfig, frames chan<- []byte) {
+	backoff := reconnect.NewBackoff(cfg.Reconnect.InitialDelay, cfg.Reconnect.MaxDelay)
+	for {
+		started := time.Now()
+		timeout := cfg.HealthCheck.FrameTimeout
+		if timeout < 2*time.Second {
+			timeout = 2 * time.Second
+		}
+		reader := audio.Reader{URL: cfg.Source, Timeout: timeout}
+		err := reader.Run(ctx, frames)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) >= cfg.HealthCheck.FrameTimeout {
+			backoff.Reset()
+		}
+		delay := backoff.Next()
+		a.logger.Printf("stream=%s audio_source_error=%q reconnect_in=%s", cfg.Name, err, delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
 }
 
 func (a *App) runSource(ctx context.Context, cfg config.StreamConfig, frames chan<- streamframe.Frame) {

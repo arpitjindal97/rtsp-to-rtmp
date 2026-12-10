@@ -23,6 +23,7 @@ import (
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/pion/rtp"
 
+	"github.com/arpitjindal97/rtsp-go/internal/audio"
 	"github.com/arpitjindal97/rtsp-go/internal/config"
 	"github.com/arpitjindal97/rtsp-go/internal/rtspout"
 )
@@ -32,6 +33,48 @@ func TestLocalRTSPURLUsesLoopbackForWildcardListener(t *testing.T) {
 		if got := localRTSPURL(listen, "tapo"); got != "rtsp://127.0.0.1:8554/tapo" {
 			t.Fatalf("localRTSPURL(%q) = %q", listen, got)
 		}
+	}
+}
+
+func TestAppPublishesSilentAACToRTSPWhenSourceUnavailable(t *testing.T) {
+	outputAddress := freeAddress(t)
+	placeholderPath := writeJPEG(t)
+	cfg := &config.Config{
+		Server: config.ServerConfig{Listen: outputAddress},
+		Streams: []config.StreamConfig{{
+			Name: "camera", Source: "rtsp://127.0.0.1:1/unreachable", OutputPath: "camera",
+			Video:       config.VideoConfig{Codec: "h264", Width: 320, Height: 180, FPS: 20, Placeholder: placeholderPath},
+			Reconnect:   config.ReconnectConfig{InitialDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
+			HealthCheck: config.HealthConfig{ConnectTimeout: 50 * time.Millisecond, FrameTimeout: 100 * time.Millisecond},
+		}},
+	}
+	application, err := New(cfg, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- application.Run(ctx) }()
+
+	audioFrames, closeClient := readAudioOutput(t, fmt.Sprintf("rtsp://%s/camera", outputAddress))
+	defer closeClient()
+	select {
+	case frame := <-audioFrames:
+		if len(frame) == 0 {
+			t.Fatal("received empty AAC access unit")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("RTSP client did not receive silent AAC")
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("application did not stop")
 	}
 }
 
@@ -238,15 +281,26 @@ func TestAppKeepsClientConnectedAcrossSourceFailureAndRecovery(t *testing.T) {
 
 	frames, closeClient := readOutput(t, fmt.Sprintf("rtsp://%s/camera1", outputAddress))
 	defer closeClient()
+	audioFrames, closeAudioClient := readAudioOutput(t, fmt.Sprintf("rtsp://%s/camera1", outputAddress))
+	defer closeAudioClient()
+	silenceContext, silenceCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	silence, err := audio.GenerateSilence(silenceContext, "ffmpeg")
+	silenceCancel()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	waitForFrameKind(t, frames, true, 3*time.Second)
+	waitForAudioKind(t, audioFrames, silence, false, 5*time.Second)
 
 	stopSource()
 	sourceServer = nil
 	waitForFrameKind(t, frames, false, 3*time.Second)
+	waitForAudioKind(t, audioFrames, silence, true, 3*time.Second)
 
 	sourceServer, stopSource = startSource(t, sourceAddress)
 	waitForFrameKind(t, frames, true, 3*time.Second)
+	waitForAudioKind(t, audioFrames, silence, false, 5*time.Second)
 
 	cancel()
 	select {
@@ -335,6 +389,25 @@ func freeAddress(t *testing.T) string {
 	return address
 }
 
+func generateTestAAC(t *testing.T) []byte {
+	t.Helper()
+	command := exec.Command(
+		"ffmpeg", "-nostdin", "-v", "error",
+		"-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=44100",
+		"-frames:a", "1", "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+		"-f", "adts", "pipe:1",
+	)
+	data, err := command.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	au, err := audio.NewADTSReader(bytes.NewReader(data)).Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return au
+}
+
 func writeJPEG(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "offline.jpg")
@@ -368,14 +441,19 @@ func startSource(t *testing.T, address string) (*rtspout.Server, func()) {
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
+	tone := generateTestAAC(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		ticker := time.NewTicker(40 * time.Millisecond)
-		defer ticker.Stop()
+		videoTicker := time.NewTicker(40 * time.Millisecond)
+		audioTicker := time.NewTicker(time.Second * 1024 / audio.SampleRate)
+		defer videoTicker.Stop()
+		defer audioTicker.Stop()
 		for {
 			select {
-			case now := <-ticker.C:
+			case now := <-videoTicker.C:
 				_ = output.WriteAU([][]byte{{0x26, 0x01, 0xaa}}, now)
+			case now := <-audioTicker.C:
+				_ = output.WriteAudio([][]byte{tone}, now)
 			case <-ctx.Done():
 				return
 			}
@@ -519,6 +597,80 @@ func readOutputCodec(t *testing.T, rawURL string, codec string, marker []byte) (
 		t.Fatal(err)
 	}
 	return frames, client.Close
+}
+
+func readAudioOutput(t *testing.T, rawURL string) (<-chan []byte, func()) {
+	t.Helper()
+	url, err := base.ParseURL(rawURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var client *gortsplib.Client
+	for {
+		client = &gortsplib.Client{Scheme: url.Scheme, Host: url.Host}
+		if err = client.Start(); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	desc, _, err := client.Describe(url)
+	if err != nil {
+		client.Close()
+		t.Fatal(err)
+	}
+	var forma *format.MPEG4Audio
+	media := desc.FindFormat(&forma)
+	if media == nil {
+		client.Close()
+		t.Fatal("AAC format not found")
+	}
+	decoder, err := forma.CreateDecoder()
+	if err != nil {
+		client.Close()
+		t.Fatal(err)
+	}
+	if _, err := client.Setup(desc.BaseURL, media, 0, 0); err != nil {
+		client.Close()
+		t.Fatal(err)
+	}
+	frames := make(chan []byte, 100)
+	client.OnPacketRTP(media, forma, func(packet *rtp.Packet) {
+		aus, decodeErr := decoder.Decode(packet)
+		if decodeErr != nil {
+			return
+		}
+		for _, au := range aus {
+			select {
+			case frames <- au:
+			default:
+			}
+		}
+	})
+	if _, err := client.Play(nil); err != nil {
+		client.Close()
+		t.Fatal(err)
+	}
+	return frames, func() { client.Close() }
+}
+
+func waitForAudioKind(t *testing.T, frames <-chan []byte, silence []byte, wantSilence bool, timeout time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case frame := <-frames:
+			if bytes.Equal(frame, silence) == wantSilence {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("did not receive audio frame with silence=%v", wantSilence)
+		}
+	}
 }
 
 func waitForFrameKind(t *testing.T, frames <-chan bool, source bool, timeout time.Duration) {

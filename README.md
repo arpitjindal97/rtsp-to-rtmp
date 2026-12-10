@@ -5,7 +5,7 @@ An RTSP video proxy that keeps downstream client sessions alive when an upstream
 ## Requirements
 
 - Go 1.24 or newer
-- `ffmpeg` in `PATH` (used at startup to encode placeholders and as the supervised RTMP publisher)
+- `ffmpeg` in `PATH` (used to encode placeholders, normalize source audio, and publish RTMP)
 
 ## Run
 
@@ -43,7 +43,7 @@ rtmp_outputs:
 
 RTMP publishing always uses stream copy. The `tapo` stream therefore remains H.265 end to end and cannot be transcoded by this program. Its RTMP destination must support HEVC in Enhanced RTMP/FLV; a conventional H.264-only RTMP service will reject it.
 
-Each destination is supervised independently. If FFmpeg exits or the destination disconnects, the program restarts only that publisher with exponential backoff. RTMP reads the stable local RTSP output, so it receives the same source/placeholder/source failover sequence as RTSP clients. Video is copied unchanged, while a silent 44.1 kHz stereo AAC track is generated for ingest services such as YouTube that require audio. Destination URLs are redacted from FFmpeg error logs because they commonly contain stream keys.
+Each destination is supervised independently. If FFmpeg exits or the destination disconnects, the program restarts only that publisher with exponential backoff. RTMP reads the stable local RTSP output, so it receives the same source/placeholder/source failover sequence as RTSP clients. Video is copied unchanged. Source audio is normalized to 44.1 kHz stereo AAC, published on both RTSP and RTMP, and replaced with encoded silence while the source is unavailable. Destination URLs are redacted from FFmpeg error logs because they commonly contain stream keys.
 
 ## Build and test
 
@@ -64,6 +64,6 @@ go build -o rtsp-go ./cmd/rtsp-go
 - Source video is repacketized but not decoded or transcoded.
 - RTMP outputs always use stream copy and do not transcode.
 - A failed RTMP destination does not stop RTSP or any other RTMP publisher.
-- The RTSP output is video-only; RTMP adds generated silent AAC without modifying the video.
+- RTSP and RTMP carry 44.1 kHz stereo AAC source audio, with silence during source outages.
 
 The configured codec, resolution and frame rate must describe the source. The placeholder is encoded with those values so clients do not see a format change during failover.
