@@ -120,6 +120,78 @@ func TestServerPublishesAACAccessUnit(t *testing.T) {
 	t.Fatal("client did not receive AAC access unit")
 }
 
+func TestServerAudioTimestampsAdvanceByAACFrameDuration(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	listener.Close()
+
+	server := NewServer(address)
+	output, err := server.Add("camera1", "h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	url, err := base.ParseURL(fmt.Sprintf("rtsp://%s/camera1", address))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := gortsplib.Client{Scheme: url.Scheme, Host: url.Host}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	desc, _, err := client.Describe(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forma *format.MPEG4Audio
+	media := desc.FindFormat(&forma)
+	if media == nil {
+		t.Fatal("AAC format not found")
+	}
+	if _, err := client.Setup(desc.BaseURL, media, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	timestamps := make(chan uint32, 32)
+	client.OnPacketRTP(media, forma, func(packet *rtp.Packet) {
+		select {
+		case timestamps <- packet.Timestamp:
+		default:
+		}
+	})
+	if _, err := client.Play(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	fixedTime := time.Now()
+	wanted := [][]byte{{0x01, 0x02, 0x03}}
+	deadline := time.Now().Add(time.Second)
+	for len(timestamps) < 3 && time.Now().Before(deadline) {
+		if err := output.WriteAudio(wanted, fixedTime); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(timestamps) < 3 {
+		t.Fatal("client did not receive three AAC packets")
+	}
+	first := <-timestamps
+	second := <-timestamps
+	third := <-timestamps
+	if second-first != 1024 || third-second != 1024 {
+		t.Fatalf("AAC timestamp deltas = %d, %d; want 1024, 1024", second-first, third-second)
+	}
+}
+
 func TestServerPublishesH265AccessUnit(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

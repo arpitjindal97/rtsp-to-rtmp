@@ -19,13 +19,15 @@ type auEncoder interface {
 }
 
 type Output struct {
-	videoMedia   *description.Media
-	videoEncoder auEncoder
-	audioMedia   *description.Media
-	audioEncoder auEncoder
-	stream       *gortsplib.ServerStream
-	start        time.Time
-	mu           sync.Mutex
+	videoMedia     *description.Media
+	videoEncoder   auEncoder
+	audioMedia     *description.Media
+	audioEncoder   auEncoder
+	stream         *gortsplib.ServerStream
+	start          time.Time
+	audioTimestamp uint32
+	audioStarted   bool
+	mu             sync.Mutex
 }
 
 func (o *Output) serverStream() *gortsplib.ServerStream {
@@ -66,7 +68,12 @@ func (o *Output) WriteAudio(au [][]byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	timestamp := uint32(now.Sub(o.start).Nanoseconds() * 44100 / int64(time.Second))
+	if !o.audioStarted {
+		o.audioTimestamp = uint32(now.Sub(o.start).Nanoseconds() * 44100 / int64(time.Second))
+		o.audioStarted = true
+	}
+	timestamp := o.audioTimestamp
+	o.audioTimestamp += uint32(len(au) * 1024)
 	for _, packet := range packets {
 		packet.Timestamp = timestamp
 		if err := o.stream.WritePacketRTPWithNTP(o.audioMedia, packet, now); err != nil {
@@ -175,6 +182,8 @@ func (s *Server) Start() error {
 			return err
 		}
 		output.start = time.Now()
+		output.audioTimestamp = 0
+		output.audioStarted = false
 		output.mu.Unlock()
 	}
 	return nil
