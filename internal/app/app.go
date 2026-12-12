@@ -129,12 +129,6 @@ func (a *App) Run(parent context.Context) error {
 			}
 		}()
 
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			a.runSource(ctx, runtime.config, frames)
-		}()
-
 		audioFrames := make(chan []byte, 256)
 		wg.Add(1)
 		go func() {
@@ -163,7 +157,7 @@ func (a *App) Run(parent context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			a.runAudioSource(ctx, runtime.config, audioFrames)
+			a.runSource(ctx, runtime.config, frames, audioFrames)
 		}()
 	}
 
@@ -196,45 +190,25 @@ func localRTSPURL(listen string, path string) string {
 	return fmt.Sprintf("rtsp://%s/%s", net.JoinHostPort(host, port), strings.Trim(path, "/"))
 }
 
-func (a *App) runAudioSource(ctx context.Context, cfg config.StreamConfig, frames chan<- []byte) {
+func (a *App) runSource(ctx context.Context, cfg config.StreamConfig, frames chan<- streamframe.Frame, audioFrames chan<- []byte) {
 	backoff := reconnect.NewBackoff(cfg.Reconnect.InitialDelay, cfg.Reconnect.MaxDelay)
 	for {
 		started := time.Now()
-		timeout := cfg.HealthCheck.FrameTimeout
-		if timeout < 2*time.Second {
-			timeout = 2 * time.Second
+		readTimeout := cfg.HealthCheck.ReadTimeout
+		if readTimeout <= 0 {
+			readTimeout = 30 * time.Second
 		}
-		reader := audio.Reader{URL: cfg.Source, Timeout: timeout}
-		err := reader.Run(ctx, frames)
-		if ctx.Err() != nil {
-			return
+		connectTimeout := cfg.HealthCheck.ConnectTimeout
+		if connectTimeout < 2*time.Second {
+			connectTimeout = 2 * time.Second
 		}
-		if time.Since(started) >= cfg.HealthCheck.FrameTimeout {
-			backoff.Reset()
-		}
-		delay := backoff.Next()
-		a.logger.Printf("stream=%s audio_source_error=%q reconnect_in=%s", cfg.Name, err, delay)
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		}
-	}
-}
-
-func (a *App) runSource(ctx context.Context, cfg config.StreamConfig, frames chan<- streamframe.Frame) {
-	backoff := reconnect.NewBackoff(cfg.Reconnect.InitialDelay, cfg.Reconnect.MaxDelay)
-	for {
-		started := time.Now()
 		reader := rtspin.Reader{
 			URL:            cfg.Source,
 			Codec:          cfg.Video.Codec,
-			ConnectTimeout: cfg.HealthCheck.ConnectTimeout,
-			ReadTimeout:    cfg.HealthCheck.FrameTimeout,
+			ConnectTimeout: connectTimeout,
+			ReadTimeout:    readTimeout,
 		}
-		err := reader.Run(ctx, frames)
+		err := reader.Run(ctx, frames, audioFrames)
 		if ctx.Err() != nil {
 			return
 		}

@@ -63,6 +63,8 @@ RTMP publishing always uses stream copy. The `tapo` stream therefore remains H.2
 
 Each destination is supervised independently. If FFmpeg exits or the destination disconnects, the program restarts only that publisher with exponential backoff. RTMP reads the stable local RTSP output, so it receives the same source/placeholder/source failover sequence as RTSP clients. Video is copied unchanged. Source audio is normalized to 44.1 kHz stereo AAC, published on both RTSP and RTMP, and replaced with encoded silence while the source is unavailable. Destination URLs are redacted from FFmpeg error logs because they commonly contain stream keys.
 
+Each source uses one RTSP connection for both video and audio. `health_check.connect_timeout` limits how long startup may take before the first video frame arrives, `health_check.read_timeout` controls the RTSP socket inactivity timeout, and `health_check.frame_timeout` controls when the stable output switches to its placeholder. Keep the read timeout substantially longer than the frame timeout so a brief network pause does not reconnect the source.
+
 ## Build
 
 The image build downloads dependencies, runs Go vet, then compiles a stripped Linux binary in the builder stage:
@@ -74,6 +76,7 @@ docker compose build
 ## Behaviour
 
 - The downstream RTSP server and client session remain alive across upstream failures.
+- Video and audio share one upstream RTSP connection per configured stream.
 - Missing source frames trigger the placeholder after `health_check.frame_timeout`.
 - Reconnection uses exponential backoff bounded by `reconnect.max_delay`.
 - The proxy waits for a source random-access frame before switching back.

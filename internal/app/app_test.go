@@ -25,6 +25,7 @@ import (
 
 	"github.com/arpitjindal97/rtsp-go/internal/audio"
 	"github.com/arpitjindal97/rtsp-go/internal/config"
+	"github.com/arpitjindal97/rtsp-go/internal/placeholder"
 	"github.com/arpitjindal97/rtsp-go/internal/rtspout"
 )
 
@@ -352,11 +353,11 @@ func TestAppKeepsTwoClientsConnectedAcrossSharedSourceFailureAndRecovery(t *test
 
 	tapoFrames, closeTapo := readOutputCodec(t, fmt.Sprintf("rtsp://%s/tapo", outputAddress), "h265", []byte{0x26, 0x01, 0xaa})
 	defer closeTapo()
-	maingateFrames, closeMaingate := readOutputCodec(t, fmt.Sprintf("rtsp://%s/maingate", outputAddress), "h264", []byte{0x65, 0xaa})
+	maingateFrames, closeMaingate := readOutputCodec(t, fmt.Sprintf("rtsp://%s/maingate", outputAddress), "h264", []byte{0x06, 0x05, 0x01, 0x00, 0x80})
 	defer closeMaingate()
 
-	waitForFrameKind(t, tapoFrames, true, 3*time.Second)
-	waitForFrameKind(t, maingateFrames, true, 3*time.Second)
+	waitForFrameKind(t, tapoFrames, true, 8*time.Second)
+	waitForFrameKind(t, maingateFrames, true, 8*time.Second)
 
 	stopSource()
 	sourceServer = nil
@@ -364,8 +365,8 @@ func TestAppKeepsTwoClientsConnectedAcrossSharedSourceFailureAndRecovery(t *test
 	waitForFrameKind(t, maingateFrames, false, 3*time.Second)
 
 	sourceServer, stopSource = startDualSource(t, sourceAddress)
-	waitForFrameKind(t, tapoFrames, true, 3*time.Second)
-	waitForFrameKind(t, maingateFrames, true, 3*time.Second)
+	waitForFrameKind(t, tapoFrames, true, 8*time.Second)
+	waitForFrameKind(t, maingateFrames, true, 8*time.Second)
 
 	cancel()
 	select {
@@ -442,6 +443,7 @@ func startSource(t *testing.T, address string) (*rtspout.Server, func()) {
 		t.Fatal(err)
 	}
 	tone := generateTestAAC(t)
+	videoAU := generateSourceAU(t, "h265", []byte{0x26, 0x01, 0xaa})
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		videoTicker := time.NewTicker(40 * time.Millisecond)
@@ -451,7 +453,7 @@ func startSource(t *testing.T, address string) (*rtspout.Server, func()) {
 		for {
 			select {
 			case now := <-videoTicker.C:
-				_ = output.WriteAU([][]byte{{0x26, 0x01, 0xaa}}, now)
+				_ = output.WriteAU(videoAU, now)
 			case now := <-audioTicker.C:
 				_ = output.WriteAudio([][]byte{tone}, now)
 			case <-ctx.Done():
@@ -479,15 +481,23 @@ func startDualSource(t *testing.T, address string) (*rtspout.Server, func()) {
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
+	tapoAU := generateSourceAU(t, "h265", []byte{0x26, 0x01, 0xaa})
+	maingateAU := generateSourceAU(t, "h264", []byte{0x06, 0x05, 0x01, 0x00, 0x80})
+	tone := generateTestAAC(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		ticker := time.NewTicker(40 * time.Millisecond)
-		defer ticker.Stop()
+		videoTicker := time.NewTicker(40 * time.Millisecond)
+		audioTicker := time.NewTicker(time.Second * 1024 / audio.SampleRate)
+		defer videoTicker.Stop()
+		defer audioTicker.Stop()
 		for {
 			select {
-			case now := <-ticker.C:
-				_ = tapo.WriteAU([][]byte{{0x26, 0x01, 0xaa}}, now)
-				_ = maingate.WriteAU([][]byte{{0x65, 0xaa}}, now)
+			case now := <-videoTicker.C:
+				_ = tapo.WriteAU(tapoAU, now)
+				_ = maingate.WriteAU(maingateAU, now)
+			case now := <-audioTicker.C:
+				_ = tapo.WriteAudio([][]byte{tone}, now)
+				_ = maingate.WriteAudio([][]byte{tone}, now)
 			case <-ctx.Done():
 				return
 			}
@@ -497,6 +507,19 @@ func startDualSource(t *testing.T, address string) (*rtspout.Server, func()) {
 		cancel()
 		server.Close()
 	}
+}
+
+func generateSourceAU(t *testing.T, codec string, marker []byte) [][]byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	au, err := placeholder.Generate(ctx, placeholder.Config{
+		Codec: codec, Width: 320, Height: 180, FPS: 20, Path: writeJPEG(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(au, marker)
 }
 
 func readOutput(t *testing.T, rawURL string) (<-chan bool, func()) {

@@ -3,135 +3,197 @@ package rtspin
 import (
 	"context"
 	"fmt"
-	"net"
+	"io"
+	"os/exec"
+	"strconv"
+	"sync"
 	"time"
 
-	"github.com/bluenviron/gortsplib/v5"
-	"github.com/bluenviron/gortsplib/v5/pkg/base"
-	"github.com/bluenviron/gortsplib/v5/pkg/description"
-	"github.com/bluenviron/gortsplib/v5/pkg/format"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h264"
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/h265"
-	"github.com/pion/rtp"
+	"github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts"
 
 	streamframe "github.com/arpitjindal97/rtsp-go/internal/stream"
 )
 
-type rtpDecoder interface {
-	Decode(*rtp.Packet) ([][]byte, error)
-}
-
 type Reader struct {
+	FFmpegPath     string
 	URL            string
 	Codec          string
 	ConnectTimeout time.Duration
 	ReadTimeout    time.Duration
 }
 
-func (r *Reader) Run(ctx context.Context, frames chan<- streamframe.Frame) error {
-	u, err := base.ParseURL(r.URL)
+func BuildSourceArgs(sourceURL string, timeout time.Duration) []string {
+	return []string{
+		"-nostdin",
+		"-loglevel", "warning",
+		"-timeout", strconv.FormatInt(timeout.Microseconds(), 10),
+		"-rtsp_transport", "tcp",
+		"-i", sourceURL,
+		"-map", "0:v:0",
+		"-c:v", "copy",
+		"-map", "0:a:0?",
+		"-c:a", "aac",
+		"-b:a", "128k",
+		"-ar", "44100",
+		"-ac", "2",
+		"-muxdelay", "0",
+		"-muxpreload", "0",
+		"-f", "mpegts",
+		"pipe:1",
+	}
+}
+
+func (r *Reader) Run(ctx context.Context, videoFrames chan<- streamframe.Frame, audioFrames chan<- []byte) error {
+	executable := r.FFmpegPath
+	if executable == "" {
+		executable = "ffmpeg"
+	}
+	if r.ConnectTimeout <= 0 {
+		return fmt.Errorf("connect timeout must be positive")
+	}
+	if r.ReadTimeout <= 0 {
+		return fmt.Errorf("read timeout must be positive")
+	}
+
+	command := exec.CommandContext(ctx, executable, BuildSourceArgs(r.URL, r.ReadTimeout)...)
+	stdout, err := command.StdoutPipe()
 	if err != nil {
 		return err
 	}
-	protocol := gortsplib.ProtocolTCP
-	client := &gortsplib.Client{
-		Scheme:      u.Scheme,
-		Host:        u.Host,
-		Protocol:    &protocol,
-		ReadTimeout: r.ReadTimeout,
-		DialContext: (&net.Dialer{Timeout: r.ConnectTimeout}).DialContext,
-	}
-	if err := client.Start(); err != nil {
-		return err
-	}
-	defer client.Close()
-
-	desc, _, err := client.Describe(u)
-	if err != nil {
+	command.Stderr = io.Discard
+	if err := command.Start(); err != nil {
 		return err
 	}
 
-	var media *description.Media
-	var forma format.Format
-	var decoder rtpDecoder
-	var randomAccess func([][]byte) bool
-	var parameters [][]byte
-	switch r.Codec {
-	case "h264":
-		var f *format.H264
-		media = desc.FindFormat(&f)
-		if media == nil {
-			return fmt.Errorf("source does not contain H264 video")
-		}
-		decoder, err = f.CreateDecoder()
-		forma = f
-		randomAccess = h264.IsRandomAccess
-		parameters = compactParameters(f.SPS, f.PPS)
-	case "h265", "hevc":
-		var f *format.H265
-		media = desc.FindFormat(&f)
-		if media == nil {
-			return fmt.Errorf("source does not contain H265 video")
-		}
-		decoder, err = f.CreateDecoder()
-		forma = f
-		randomAccess = h265.IsRandomAccess
-		parameters = compactParameters(f.VPS, f.SPS, f.PPS)
-	default:
-		return fmt.Errorf("unsupported codec %q", r.Codec)
-	}
-	if err != nil {
-		return err
-	}
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	readResult := make(chan error, 1)
+	go func() {
+		readResult <- readTransportStream(ctx, stdout, r.Codec, videoFrames, audioFrames, func() {
+			startedOnce.Do(func() { close(started) })
+		})
+	}()
 
-	if _, err := client.Setup(desc.BaseURL, media, 0, 0); err != nil {
-		return err
-	}
-	client.OnPacketRTP(media, forma, func(packet *rtp.Packet) {
-		au, decodeErr := decoder.Decode(packet)
-		if decodeErr != nil {
-			return
-		}
-		random := randomAccess(au)
-		frame := streamframe.Frame{AU: prependParameters(au, parameters, random), RandomAccess: random}
-		select {
-		case frames <- frame:
-		case <-ctx.Done():
-		}
-	})
-
-	if _, err := client.Play(nil); err != nil {
-		return err
-	}
-
-	wait := make(chan error, 1)
-	go func() { wait <- client.Wait() }()
+	connectTimer := time.NewTimer(r.ConnectTimeout)
 	select {
-	case <-ctx.Done():
-		client.Close()
-		<-wait
-		return nil
-	case err := <-wait:
+	case <-started:
+		if !connectTimer.Stop() {
+			<-connectTimer.C
+		}
+	case err := <-readResult:
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
+	case <-connectTimer.C:
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return fmt.Errorf("source did not produce video within %s", r.ConnectTimeout)
+	case <-ctx.Done():
+		if !connectTimer.Stop() {
+			<-connectTimer.C
+		}
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return nil
+	}
+
+	select {
+	case err := <-readResult:
+		_ = command.Process.Kill()
+		waitErr := command.Wait()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if waitErr != nil {
+			return fmt.Errorf("source process: %w", waitErr)
+		}
+		return io.EOF
+	case <-ctx.Done():
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		return nil
 	}
 }
 
-func compactParameters(values ...[]byte) [][]byte {
-	out := make([][]byte, 0, len(values))
-	for _, value := range values {
-		if len(value) != 0 {
-			out = append(out, value)
+func readTransportStream(
+	ctx context.Context,
+	input io.Reader,
+	codec string,
+	videoFrames chan<- streamframe.Frame,
+	audioFrames chan<- []byte,
+	onVideo func(),
+) error {
+	reader := &mpegts.Reader{R: input}
+	if err := reader.Initialize(); err != nil {
+		return fmt.Errorf("initialize source transport stream: %w", err)
+	}
+
+	videoFound := false
+	for _, track := range reader.Tracks() {
+		switch track.Codec.(type) {
+		case *mpegts.CodecH264:
+			if codec != "h264" {
+				continue
+			}
+			videoFound = true
+			reader.OnDataH264(track, func(_ int64, _ int64, au [][]byte) error {
+				onVideo()
+				frame := streamframe.Frame{AU: au, RandomAccess: h264.IsRandomAccess(au)}
+				select {
+				case videoFrames <- frame:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+
+		case *mpegts.CodecH265:
+			if codec != "h265" && codec != "hevc" {
+				continue
+			}
+			videoFound = true
+			reader.OnDataH265(track, func(_ int64, _ int64, au [][]byte) error {
+				onVideo()
+				frame := streamframe.Frame{AU: au, RandomAccess: h265.IsRandomAccess(au)}
+				select {
+				case videoFrames <- frame:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+
+		case *mpegts.CodecMPEG4Audio:
+			reader.OnDataMPEG4Audio(track, func(_ int64, aus [][]byte) error {
+				for _, au := range aus {
+					select {
+					case audioFrames <- au:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				return nil
+			})
 		}
 	}
-	return out
-}
-
-func prependParameters(au [][]byte, parameters [][]byte, randomAccess bool) [][]byte {
-	if !randomAccess || len(parameters) == 0 {
-		return au
+	if !videoFound {
+		return fmt.Errorf("source does not contain %s video", codec)
 	}
-	out := make([][]byte, 0, len(parameters)+len(au))
-	out = append(out, parameters...)
-	out = append(out, au...)
-	return out
+
+	for {
+		if err := reader.Read(); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("read source transport stream: %w", err)
+		}
+	}
 }

@@ -73,12 +73,14 @@ func (c *ReconnectConfig) UnmarshalYAML(node *yaml.Node) error {
 
 type HealthConfig struct {
 	ConnectTimeout time.Duration `yaml:"-"`
+	ReadTimeout    time.Duration `yaml:"-"`
 	FrameTimeout   time.Duration `yaml:"-"`
 }
 
 func (c *HealthConfig) UnmarshalYAML(node *yaml.Node) error {
 	var raw struct {
 		ConnectTimeout string `yaml:"connect_timeout"`
+		ReadTimeout    string `yaml:"read_timeout"`
 		FrameTimeout   string `yaml:"frame_timeout"`
 	}
 	if err := node.Decode(&raw); err != nil {
@@ -88,6 +90,14 @@ func (c *HealthConfig) UnmarshalYAML(node *yaml.Node) error {
 	c.ConnectTimeout, err = time.ParseDuration(raw.ConnectTimeout)
 	if err != nil {
 		return fmt.Errorf("invalid connect_timeout: %w", err)
+	}
+	if raw.ReadTimeout == "" {
+		c.ReadTimeout = 30 * time.Second
+	} else {
+		c.ReadTimeout, err = time.ParseDuration(raw.ReadTimeout)
+		if err != nil {
+			return fmt.Errorf("invalid read_timeout: %w", err)
+		}
 	}
 	c.FrameTimeout, err = time.ParseDuration(raw.FrameTimeout)
 	if err != nil {
@@ -175,7 +185,7 @@ func validateStream(stream *StreamConfig, configDir string) error {
 	if stream.Reconnect.InitialDelay <= 0 || stream.Reconnect.MaxDelay <= 0 || stream.Reconnect.InitialDelay > stream.Reconnect.MaxDelay {
 		return fmt.Errorf("reconnect delays must be positive and initial_delay must not exceed max_delay")
 	}
-	if stream.HealthCheck.ConnectTimeout <= 0 || stream.HealthCheck.FrameTimeout <= 0 {
+	if stream.HealthCheck.ConnectTimeout <= 0 || stream.HealthCheck.ReadTimeout <= 0 || stream.HealthCheck.FrameTimeout <= 0 {
 		return fmt.Errorf("health-check timeouts must be positive")
 	}
 	for i := range stream.RTMPOutputs {

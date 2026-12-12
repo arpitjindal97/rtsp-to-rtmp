@@ -27,6 +27,7 @@ streams:
       max_delay: 3s
     health_check:
       connect_timeout: 2s
+      read_timeout: 30s
       frame_timeout: 3s
 `), 0o600)
 	if err != nil {
@@ -52,6 +53,9 @@ streams:
 	}
 	if stream.HealthCheck.FrameTimeout != 3*time.Second {
 		t.Fatalf("frame timeout = %v", stream.HealthCheck.FrameTimeout)
+	}
+	if stream.HealthCheck.ReadTimeout != 30*time.Second {
+		t.Fatalf("read timeout = %v", stream.HealthCheck.ReadTimeout)
 	}
 }
 
