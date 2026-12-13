@@ -1,11 +1,8 @@
 services:
   rtsp-go:
-    platform: ${DOCKER_PLATFORM:-linux/arm64}
     build:
       context: .
       dockerfile: Dockerfile
-      platforms:
-        - ${DOCKER_PLATFORM:-linux/arm64}
     container_name: rtsp-go
     restart: unless-stopped
     ports:
